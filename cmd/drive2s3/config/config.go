@@ -16,9 +16,11 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -26,9 +28,11 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/pluto-org-co/fsio/filesystem/googledrive"
 	"github.com/pluto-org-co/fsio/filesystem/s3"
+	"github.com/pluto-org-co/fsio/filter"
 	"github.com/pluto-org-co/fsio/googleutils"
 	"golang.org/x/oauth2/google"
 	"golang.org/x/oauth2/jwt"
+	"gopkg.in/yaml.v3"
 )
 
 type (
@@ -46,13 +50,83 @@ type (
 		Bucket       string        `yaml:"bucket"`
 		CacheExpiry  time.Duration `yaml:"cache-expiry"`
 	}
+	// Rules of one list for one kind of name.
+	// Exact entries are compared 1 to 1, Regexp entries are Go regular expressions
+	// (unanchored: use ^ and $ to match the whole name).
+	Rules struct {
+		Exact  []string `yaml:"exact"`
+		Regexp []string `yaml:"regexp"`
+	}
+	// Content of the whitelist or blacklist section.
+	FilterList struct {
+		// Matched against the domain names listed for other-users. Case-insensitive.
+		Domains Rules `yaml:"domains"`
+		// Matched against the primary e-mail of the accounts listed for other-users. Case-insensitive.
+		Users Rules `yaml:"users"`
+		// Matched against the names of the shared drives listed for shared-drive. Case-sensitive.
+		Drives Rules `yaml:"drives"`
+	}
 	Config struct {
 		Workers  int           `yaml:"workers"`
 		Interval time.Duration `yaml:"interval"`
 		Drive    Drive         `yaml:"drive"`
 		S3       S3            `yaml:"s3"`
+		// When a kind of name has whitelist entries, only the matching names are backed up.
+		Whitelist FilterList `yaml:"whitelist"`
+		// Matching names are never backed up, even when whitelisted.
+		Blacklist FilterList `yaml:"blacklist"`
+	}
+
+	// Compiled whitelist and blacklist, one filter per kind of name.
+	Filters struct {
+		Domains *filter.Filter
+		Users   *filter.Filter
+		Drives  *filter.Filter
 	}
 )
+
+// Parse decodes a YAML configuration. Unknown keys are rejected: a misspelled
+// whitelist/blacklist section would otherwise be ignored silently and the whole
+// Google Workspace backed up.
+func Parse(contents []byte) (cfg *Config, err error) {
+	cfg = new(Config)
+	decoder := yaml.NewDecoder(bytes.NewReader(contents))
+	decoder.KnownFields(true)
+	err = decoder.Decode(cfg)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func (r Rules) rules() (rules filter.Rules) {
+	return filter.Rules{Exact: r.Exact, Regexp: r.Regexp}
+}
+
+// Filters compiles the whitelist and blacklist sections.
+// It fails on an empty entry or a regular expression that doesn't compile.
+func (c *Config) Filters() (filters Filters, err error) {
+	filters.Domains, err = filter.New(c.Whitelist.Domains.rules(), c.Blacklist.Domains.rules(), filter.WithFoldCase())
+	if err != nil {
+		return filters, fmt.Errorf("invalid domains filter: %w", err)
+	}
+
+	filters.Users, err = filter.New(c.Whitelist.Users.rules(), c.Blacklist.Users.rules(), filter.WithFoldCase())
+	if err != nil {
+		return filters, fmt.Errorf("invalid users filter: %w", err)
+	}
+
+	filters.Drives, err = filter.New(c.Whitelist.Drives.rules(), c.Blacklist.Drives.rules())
+	if err != nil {
+		return filters, fmt.Errorf("invalid drives filter: %w", err)
+	}
+	return filters, nil
+}
+
+// Empty reports whether no filter is configured.
+func (f Filters) Empty() (empty bool) {
+	return f.Domains.Empty() && f.Users.Empty() && f.Drives.Empty()
+}
 
 func (c *Config) S3Fs(ctx context.Context) (fs *s3.S3, err error) {
 	client, err := minio.New(
@@ -86,6 +160,11 @@ func (c *Config) DriveFs(ctx context.Context) (fs *googledrive.GoogleDrive, err 
 		return nil, fmt.Errorf("failed to prepare jwt configuration: %w", err)
 	}
 
+	filters, err := c.Filters()
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare filters: %w", err)
+	}
+
 	gd := googledrive.New(googledrive.Config{
 		JWTLoader: func() (config *jwt.Config) {
 			config, _ = google.JWTConfigFromJSON(accountFile, googleutils.Scopes...)
@@ -95,6 +174,9 @@ func (c *Config) DriveFs(ctx context.Context) (fs *googledrive.GoogleDrive, err 
 		CurrentAccount: c.Drive.CurrentAccount,
 		SharedDrive:    c.Drive.SharedDrive,
 		OtherUsers:     c.Drive.OtherUsers,
+		Domains:        filters.Domains,
+		Users:          filters.Users,
+		Drives:         filters.Drives,
 	})
 
 	var found bool
@@ -104,6 +186,9 @@ func (c *Config) DriveFs(ctx context.Context) (fs *googledrive.GoogleDrive, err 
 	}
 
 	if !found {
+		if !filters.Empty() {
+			return nil, errors.New("failed to test google drive fs: no file found, check that the whitelist/blacklist sections leave something to back up")
+		}
 		return nil, errors.New("failed to test google drive fs")
 	}
 	return gd, nil

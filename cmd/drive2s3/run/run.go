@@ -26,7 +26,6 @@ import (
 
 	"github.com/pluto-org-co/fsio/cmd/drive2s3/config"
 	"github.com/urfave/cli/v3"
-	"gopkg.in/yaml.v3"
 )
 
 var ConfigFlag = "config"
@@ -46,11 +45,19 @@ var RunCommand = &cli.Command{
 			return fmt.Errorf("failed to read file: %w", err)
 		}
 
-		var cfg config.Config
-		err = yaml.Unmarshal(contents, &cfg)
+		cfg, err := config.Parse(contents)
 		if err != nil {
 			return fmt.Errorf("failed to unmarshal contents: %w", err)
 		}
+
+		// Compiled here only to fail fast, before connecting to S3 and Google.
+		filters, err := cfg.Filters()
+		if err != nil {
+			return fmt.Errorf("invalid configuration: %w", err)
+		}
+		log.Println("Domains filter:", filters.Domains)
+		log.Println("Users filter:", filters.Users)
+		log.Println("Drives filter:", filters.Drives)
 
 		log.Println("Preparing S3 FS")
 		s3Fs, err := cfg.S3Fs(ctx)

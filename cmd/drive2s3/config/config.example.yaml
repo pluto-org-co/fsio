@@ -27,3 +27,26 @@ s3:
   client-secret: "[REDACTED_CLIENT_SECRET]"
   endpoint: "[REDACTED_PRIVATE_ENDPOINT]"
   cache-expiry: 1m
+# Optional filters, see README.md. Empty lists filter nothing.
+# exact: names compared 1 to 1. regexp: Go regular expressions, unanchored (use ^ and $).
+# domains and users ignore case, drives don't.
+whitelist:
+  domains:
+    exact: []
+    regexp: []
+  users:
+    exact: []
+    regexp: []
+  drives:
+    exact: []
+    regexp: []
+blacklist:
+  domains:
+    exact: []
+    regexp: []
+  users:
+    exact: []
+    regexp: []
+  drives:
+    exact: []
+    regexp: []

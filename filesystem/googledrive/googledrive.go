@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/pluto-org-co/fsio/filesystem"
+	"github.com/pluto-org-co/fsio/filter"
 	"github.com/pluto-org-co/fsio/googleutils/directory"
 	"github.com/pluto-org-co/fsio/googleutils/drives"
 	"github.com/pluto-org-co/fsio/googleutils/shareddrives"
@@ -43,6 +44,9 @@ type GoogleDrive struct {
 	otherUsers     bool
 	sharedDrives   bool
 	currentAccount bool
+	domains        *filter.Filter
+	users          *filter.Filter
+	drives         *filter.Filter
 }
 
 func New(conf Config) (g *GoogleDrive) {
@@ -51,6 +55,9 @@ func New(conf Config) (g *GoogleDrive) {
 		otherUsers:     conf.OtherUsers,
 		sharedDrives:   conf.SharedDrive,
 		currentAccount: conf.CurrentAccount,
+		domains:        conf.Domains,
+		users:          conf.Users,
+		drives:         conf.Drives,
 	}
 }
 
@@ -69,6 +76,39 @@ type Config struct {
 	SharedDrive bool
 	// Handle files of the current account
 	CurrentAccount bool
+
+	// Optional filters. A nil filter lets everything through.
+	// Filtered out domains, users and drives are skipped before any Drive API call is made
+	// for them, and Open/ChecksumTime/ChecksumSha256 refuse their files with filter.ErrExcluded.
+
+	// Domains filters the domains listed by OtherUsers, by domain name.
+	Domains *filter.Filter
+	// Users filters the accounts listed by OtherUsers, by primary e-mail.
+	// It doesn't apply to CurrentAccount, which is controlled by its own flag.
+	Users *filter.Filter
+	// Drives filters the shared drives listed by SharedDrive, by drive name.
+	Drives *filter.Filter
+}
+
+// excluded reports, without calling any Google API, whether the location belongs to a
+// shared drive, a domain or a user left out by the filters.
+func (g *GoogleDrive) excluded(location []string) (err error) {
+	if ok, driveName, _ := g.filenameIsCurrentSharedDrives(location); ok {
+		if !g.drives.Allowed(driveName) {
+			return fmt.Errorf("drive %s: %w", driveName, filter.ErrExcluded)
+		}
+		return nil
+	}
+
+	if ok, domain, username, _ := g.filenameIsUserAccountDrive(location); ok {
+		if !g.domains.Allowed(domain) {
+			return fmt.Errorf("domain %s: %w", domain, filter.ErrExcluded)
+		}
+		if !g.users.Allowed(username) {
+			return fmt.Errorf("user %s: %w", username, filter.ErrExcluded)
+		}
+	}
+	return nil
 }
 
 func (g *GoogleDrive) currentUserFilename(location []string) (finalLocation []string) {
@@ -125,6 +165,10 @@ func (g *GoogleDrive) ClientFromConf(ctx context.Context, conf *jwt.Config) (cli
 }
 
 func (g *GoogleDrive) ChecksumTime(ctx context.Context, location []string) (checksum string, err error) {
+	if err := g.excluded(location); err != nil {
+		return "", err
+	}
+
 	baseConf := g.jwtLoader()
 	baseClient := g.ClientFromConf(ctx, baseConf)
 
@@ -190,6 +234,10 @@ func (g *GoogleDrive) ChecksumTime(ctx context.Context, location []string) (chec
 }
 
 func (g *GoogleDrive) ChecksumSha256(ctx context.Context, location []string) (checksum string, err error) {
+	if err := g.excluded(location); err != nil {
+		return "", err
+	}
+
 	baseConf := g.jwtLoader()
 	baseClient := g.ClientFromConf(ctx, baseConf)
 
@@ -283,6 +331,11 @@ func (g *GoogleDrive) Files(ctx context.Context) (seq iter.Seq[filesystem.FileEn
 
 		if g.sharedDrives {
 			for drive := range shareddrives.SeqDrives(ctx, driveSvc) {
+				if !g.drives.Allowed(drive.Name) {
+					log.Printf("SKIP drive (filtered): %s", drive.Name)
+					continue
+				}
+
 				for location, file := range shareddrives.SeqFiles(ctx, driveSvc, drive.Id) {
 					modTime, _ := time.Parse(time.RFC3339, file.ModifiedTime)
 					entry := &filesystem.SimpleFileEntry{
@@ -298,7 +351,21 @@ func (g *GoogleDrive) Files(ctx context.Context) (seq iter.Seq[filesystem.FileEn
 
 		if g.otherUsers && adminSvc != nil {
 			for domain := range directory.SeqDomains(ctx, adminSvc) {
+				if !g.domains.Allowed(domain.DomainName) {
+					log.Printf("SKIP domain (filtered): %s", domain.DomainName)
+					continue
+				}
+
+				var listedUsers, skippedUsers int
 				for user := range directory.SeqUsers(ctx, adminSvc, domain.DomainName) {
+					// Checked before creating the user's Drive service, so a filtered
+					// account costs no Drive API quota.
+					if !g.users.Allowed(user.PrimaryEmail) {
+						skippedUsers++
+						continue
+					}
+					listedUsers++
+
 					userConf := g.jwtLoader()
 					userConf.Subject = user.PrimaryEmail
 
@@ -318,12 +385,20 @@ func (g *GoogleDrive) Files(ctx context.Context) (seq iter.Seq[filesystem.FileEn
 						}
 					}
 				}
+
+				if !g.users.Empty() {
+					log.Printf("Domain %s: %d users listed, %d skipped by filters", domain.DomainName, listedUsers, skippedUsers)
+				}
 			}
 		}
 	}
 }
 
 func (g *GoogleDrive) Open(ctx context.Context, location []string) (rc io.ReadCloser, err error) {
+	if err := g.excluded(location); err != nil {
+		return nil, err
+	}
+
 	driveSvc, err := drive.NewService(ctx, option.WithHTTPClient(g.ClientFromConf(ctx, g.jwtLoader())))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create drive service: %w", err)
@@ -351,7 +426,7 @@ func (g *GoogleDrive) Open(ctx context.Context, location []string) (rc io.ReadCl
 				}
 			}
 			if driveId == "" {
-				return nil, fmt.Errorf("failed to find drive by its name: %w", err)
+				return nil, fmt.Errorf("failed to find drive by its name: %s", drivename)
 			}
 
 			rc, err := shareddrives.Open(ctx, driveSvc, driveId, filename)
